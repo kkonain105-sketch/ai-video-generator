@@ -1,0 +1,157 @@
+name: render-video.yml
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique Google Sheet ID"
+        required: true
+        type: string
+
+      video_url:
+        description: "Direct Pexels MP4 URL"
+        required: true
+        type: string
+
+      post_title:
+        description: "Video title"
+        required: true
+        type: string
+
+      scene_1:
+        description: "First scene text"
+        required: true
+        type: string
+
+      scene_2:
+        description: "Second scene text"
+        required: true
+        type: string
+
+      scene_3:
+        description: "Third scene text"
+        required: true
+        type: string
+
+      scene_4:
+        description: "Fourth scene text"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  render-video:
+    runs-on: ubuntu-latest
+
+    env:
+      JOB_ID: ${{ inputs.job_id }}
+      VIDEO_URL: ${{ inputs.video_url }}
+      POST_TITLE: ${{ inputs.post_title }}
+      SCENE_1: ${{ inputs.scene_1 }}
+      SCENE_2: ${{ inputs.scene_2 }}
+      SCENE_3: ${{ inputs.scene_3 }}
+      SCENE_4: ${{ inputs.scene_4 }}
+
+    steps:
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Download stock video
+        run: |
+          curl --fail --location \
+            --retry 3 \
+            --output input.mp4 \
+            "$VIDEO_URL"
+
+      - name: Validate downloaded video
+        run: |
+          ffprobe -v error input.mp4
+
+      - name: Create subtitle scenes
+        run: |
+          python3 <<'PY'
+          import os
+          import textwrap
+
+          scenes = [
+              os.environ["SCENE_1"],
+              os.environ["SCENE_2"],
+              os.environ["SCENE_3"],
+              os.environ["SCENE_4"],
+          ]
+
+          timings = [
+              ("00:00:00,000", "00:00:12,000"),
+              ("00:00:12,000", "00:00:24,000"),
+              ("00:00:24,000", "00:00:36,000"),
+              ("00:00:36,000", "00:00:48,000"),
+          ]
+
+          with open("scenes.srt", "w", encoding="utf-8") as file:
+              for index, (scene, timing) in enumerate(zip(scenes, timings), start=1):
+                  clean_scene = " ".join(scene.replace("\n", " ").split())
+                  wrapped_scene = "\n".join(
+                      textwrap.wrap(clean_scene, width=32)
+                  )
+
+                  file.write(f"{index}\n")
+                  file.write(f"{timing[0]} --> {timing[1]}\n")
+                  file.write(f"{wrapped_scene}\n\n")
+          PY
+
+          cat scenes.srt
+
+      - name: Render vertical Facebook video
+        run: |
+          ffmpeg -y \
+            -stream_loop -1 \
+            -i input.mp4 \
+            -t 48 \
+            -vf "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,subtitles=scenes.srt:force_style='FontName=DejaVu Sans,FontSize=28,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=3,Shadow=1,Alignment=2,MarginV=180'" \
+            -r 30 \
+            -c:v libx264 \
+            -preset medium \
+            -crf 23 \
+            -pix_fmt yuv420p \
+            -movflags +faststart \
+            -an \
+            output.mp4
+
+      - name: Validate rendered video
+        run: |
+          ffprobe -v error output.mp4
+          ls -lh output.mp4
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-video-${{ inputs.job_id }}
+          path: output.mp4
+          retention-days: 7
+
+      - name: Create public GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SAFE_JOB_ID=$(printf '%s' "$JOB_ID" | tr -cd 'a-zA-Z0-9._-')
+          TAG="video-${SAFE_JOB_ID}"
+
+          if [ -z "$SAFE_JOB_ID" ]; then
+            echo "Invalid job ID."
+            exit 1
+          fi
+
+          gh release delete "$TAG" \
+            --yes \
+            --cleanup-tag 2>/dev/null || true
+
+          gh release create "$TAG" \
+            output.mp4 \
+            --title "$POST_TITLE" \
+            --notes "Automatically rendered Facebook video for job ID: $JOB_ID"
+
+          echo "Release tag: $TAG"
